@@ -1,5 +1,11 @@
+# Source - https://stackoverflow.com/a/59207108
+# Posted by AChampion
+# Retrieved 2026-11-03, License - CC BY-SA 4.0
+
+from __future__ import annotations
+
 from enum import Enum, IntEnum
-from typing import Self, Callable, Any, TypeVar
+from typing import Self, Callable, Any
 from xml.etree import ElementTree as ET
 import re
 
@@ -14,7 +20,7 @@ import re
 #####################
 
 def upper_hex(number : int, padding : int):
-    """Creates an uppercase hexadecimal string such as "#123456\""""
+    """ Creates an uppercase hexadecimal string such as "#123456" """
     return str(hex(number))[2:].ljust(padding, '0').upper()
 
 #################
@@ -163,9 +169,27 @@ Align = Justify
 # Pens and windows #
 ####################
 
-class Pen:
+class NamedValues:
+    def __getattr__(self, name):
+        if name in self.__slots__:
+            return None
+        else:
+            raise AttributeError(f"Invalid attribute for {self.__class__.__name__}: {name}")
+    def eq_attr(self, name, value):
+        if name not in self.__slots__:
+            raise ValueError(f"Invalid pen attribute: {name}")
+        return (value == getattr(self, value))
+
+    def __eq__(self, other):
+        for name in self.__slots__:
+            if not other.eq_attr(name, getattr(self, name)):
+                return False
+        return True
+
+class Pen(NamedValues):
     """ A YTT pen, containing styling information for text """
-    __slots__ = ("bold",
+    __slots__ = ("base",
+                 "bold",
                  "italics",
                  "under",
                  "strike",
@@ -202,43 +226,20 @@ class Pen:
             """
         for name in properties.keys():
             setattr(self, name, properties[name])
-    
-    def __getattr__(self, name):
-        if name in self.__slots__:
-            return None
-        else:
-            raise AttributeError(f"Invalid pen attribute: {name}")
-    
-    def full(self):
-        d = dir(self)
-        for name in self.__slots__:
-            if name not in d:
-                return False
-        return True
 
-    def eq_attr(self, name, value):
-        if self not in __slots__:
-            raise ValueError(f"Invalid pen attribute: {name}")
-        return (value == getattr(self, value))
-
-    def __eq__(self, other):
-        for name in self.__slots__:
-            if not other.eq_attr(name, getattr(self, value)):
-                return False
-        return True
-
-class Window:
+class WinStyle:
     __slots__ = ("base_pen",
                  "pos",
                  "anchor",
                  "justify",
                  "text_dir")
 
-    def __init__(self, base_pen : Pen, **properties):
+    def __init__(self, **properties):
         """
         Initialises a window. base_pen parameter sets the default pen for the window.
         
         Allowed parameters for properties are:
+            base_pen (PenRef): Position of the window on the screen
             pos (ScreenPos): Position of the window on the screen
             anchor (Anchor): Window anchoring point
             justify (Justify): Window text alignment
@@ -246,30 +247,6 @@ class Window:
         """
         for name in properties.keys():
             setattr(self, name, properties[name])
-    
-    def __getattr__(self, name):
-        if name in self.__slots__:
-            return None
-        else:
-            raise AttributeError(f"Invalid window attribute: {name}")
-    
-    def full(self):
-        d = dir(self)
-        for name in self.__slots__:
-            if name not in d:
-                return False
-        return True
-
-    def eq_attr(self, name, value):
-        if self not in __slots__:
-            raise ValueError(f"Invalid window attribute: {name}")
-        return (value == getattr(self, value))
-
-    def __eq__(self, other):
-        for name in self.__slots__:
-            if not other.eq_attr(name, getattr(self, value)):
-                return False
-        return True
 
 #############################
 # Command syntax definition #
@@ -329,15 +306,17 @@ class IntArgDef(CmdArgDef):
 class IntEnumArgDef(CmdArgDef):
     """ Generic integer enum argument definition """
     enum : type[IntEnum]
+    aliases : dict[str, IntEnum]
     
-    def eval_int_enum(value : str):
-        try:
-            return enum(int(value))
-        except ValueError:
-            return enum[value]
+    def eval_int_enum(self, value : str):
+        if value in self.aliases.keys():
+            return self.aliases[value]
+        else:
+            return self.enum(int(str))
     
-    def __init__(self, name : str, enum : type[Enum]) -> Self:
+    def __init__(self, name : str, enum : type[IntEnum], **aliases) -> Self:
         self.enum = enum
+        self.aliases = aliases
         super().__init__(name, self.eval_int_enum)
 
 class ColourArgDef(CmdArgDef):
@@ -363,10 +342,12 @@ class CmdDef:
     """ A command definition for syntax commands """
     name : str
     args : list[str]
-    apply : Callable[[Self, ET.Element], ET.Element] = lambda x : None
-    def __init__(self, name : str, *args : CmdArgDef) -> None:
+    apply : Callable[[Self, DocTracker], None]
+    
+    def __init__(self, name : str, action : Callable[[Self, DocTracker], None], *args : CmdArgDef) -> None:
         self.name = name
         self.args = args
+        self.apply = action
     
     def __repr__(self) -> str:
         txt = CMD_OP.value + self.name
@@ -392,25 +373,49 @@ class ReadCmd:
         for i, arg in enumerate(args):
             if arg is not None:
                 self.arg_list[i] = cmd_def.args[i].evaluate(arg)
+    def __call__(self, context : DocTracker):
+        self.cmd_def.apply(context, *self.arg_list)
         
 ###################
 # Command actions #
 ###################
 
+class Partial:
+    def __init__(self, func, **kwargs):
+        self.func = func
+        self.kwargs = kwargs
+    def __call__(self, *args, **kwargs):
+        return self.func(*args, **(self.kwargs | kwargs))
 
+class SwitchPenAttr:
+    def __init__(self, attr : str):
+        self.attr = attr
+    def __call__(self, context : DocTracker, *_):
+        if context.curr_phase == ParserPhase.HEAD or context.curr_phase == ParserPhase.BODY:
+            setattr(self.attr, not getattr(context.curr_pen, self.attr, False))
+
+class SetPenAttrs():
+    def __init__(self, *attrs : Any):
+        self.attrs = attrs
+    def __call__(self, context : DocTracker, *args : Args):
+        for i in range(len(args)):
+            if args[i] is not None:
+                if context.curr_phase == ParserPhase.HEAD or context.curr_phase == ParserPhase.BODY:
+                    getattr(context.curr_win, "")
+                    
 
 #######################
 # Command definitions #
 #######################
 
-CMD_BOLD = CmdDef("b")
-CMD_ITALICS = CmdDef("i")
-CMD_UL = CmdDef("u")
-CMD_STRIKE = CmdDef("s")
+CMD_BOLD = CmdDef("b", SwitchPenAttr("b"))
+CMD_ITALICS = CmdDef("i", SwitchPenAttr("i"))
+CMD_UL = CmdDef("u", SwitchPenAttr("u"))
+CMD_STRIKE = CmdDef("s", SwitchPenAttr("s"))
 
 CMD_ARG_COLOUR = ColourArgDef("colour")
 CMD_ARG_OPACITY = IntArgDef("opacity")
-CMD_ARG_EDGE = IntEnumArgDef("edge", Edge)
+CMD_ARG_EDGE = IntEnumArgDef("edge", Edge, bevel = Edge.BEVEL)
 
 CMD_FG = CmdDef("fg", CMD_ARG_COLOUR, CMD_ARG_OPACITY)
 CMD_BG = CmdDef("bg", CMD_ARG_COLOUR, CMD_ARG_OPACITY)
@@ -434,13 +439,18 @@ CMD_PEN_RESET = CmdDef("r")
 # THE PARSER #
 ##############
 
+# Changes imported method so that it can accept all objects that can be converted to a string
 _escape_attrib = ET._escape_attrib
 ET._escape_attrib = lambda x : _escape_attrib(str(x))
 
 class PenBase:
     name : str
     base : Pen
-    variants : list[Pen]
+    variants : list[Pen] = list()
+    
+    def __init__(self, base : Pen, name : str):
+        self.base = base
+        self.name = name
 
 class PenTracker:
     pens : list[PenBase] = []
@@ -451,21 +461,25 @@ class PenTracker:
         self.indices[item.name] = len(self.pens) - 1
     
     def get_id(self, name : str, var : int | None = None):
-        id = 1
+        idnum = 1
         pen_idx = self.indices[name]
         for i in range(pen_idx):
-            id += len(self.pens[i]) + 1
+            idnum += len(self.pens[i]) + 1
         if var is None:
-            return str(id)
+            return str(idnum)
         else:
-            return str(id + var + 1)
+            return str(idnum + var + 1)
+    
+    def get_merge(self, base : PenRef, to_merge : Pen):
+        """ Returns a reference to a pen variant obtained by merging the provided base with the non None attributes in the provided pen """
+        
 
 class PenRef:
     name : str
     tracker : PenTracker
     variant : int | None
     
-    def __init__(self, tracker : PenTracker, name : str, var : int | None = None):
+    def __init__(self, tracker : PenTracker, name : str, variant : int | None = None):
         self.tracker = tracker
         self.name = name
         self.var = variant
@@ -476,14 +490,16 @@ class PenRef:
 class ParserPhase(Enum):
     HEAD = 0
     BODY = 1
+    INTERPOLATE = 99
 
 class DocTracker:
     doc : ET.ElementTree
     pens : PenTracker
     windows : list
-    curr_pen : Pen
+    curr_pen : PenRef
     curr_win : Window
-    
+    curr_phase : ParserPhase
+    defining : bool
     
 class Parser:
     _curr : str
@@ -497,12 +513,14 @@ class Parser:
         _doc = ET.ElementTree()
         for line in lines:
             self._parse_line(line)
-        doc = self._clear_parser()
+        self._clear_parser()
         return _doc
 
     def _parse_line(self, line: str):
         pass
         
+    def _clear_parser(self):
+        return ...
     
     
 
