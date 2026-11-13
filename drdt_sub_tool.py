@@ -1,13 +1,37 @@
+#pylint:disable=W0105
 # Source - https://stackoverflow.com/a/59207108
+
 # Posted by AChampion
+
 # Retrieved 2026-11-03, License - CC BY-SA 4.0
+
+
 
 from __future__ import annotations
 
 from enum import Enum, IntEnum
-from typing import Self, Callable, Any
+from typing import Self, Callable, Any, Args
 from xml.etree import ElementTree as ET
 import re
+
+"""
+Process:
+    for each line in the document:
+        each command is converted to a read command and added to the list of actions
+        plain text will be converted to a text-adding action
+        a line-ending command will be.added at the end of a line
+    for each command:
+        run the read command, which will take the state and changed it according to its read arguments
+
+The state is comprised of:
+    the element tree
+    a pen reference
+    a current window pos
+    a current window style
+    other 
+    
+"""
+
 
 ############
 # Settings #
@@ -170,6 +194,7 @@ Align = Justify
 ####################
 
 class NamedValues:
+    __slots__ = ()
     def __getattr__(self, name):
         if name in self.__slots__:
             return None
@@ -185,6 +210,20 @@ class NamedValues:
             if not other.eq_attr(name, getattr(self, name)):
                 return False
         return True
+    
+    def copy(self) -> Self:
+        cp = Pen()
+        for attr in self.__slots__:
+            setattr(cp, getattr(self, attr))
+        return cp
+    
+    def merge(self, other : Self) -> Self:
+        merged = self.copy()
+        for attr in self.__slots__:
+            if val := getattr(other, attr) is not None:
+                setattr(merged, attr, val)
+        return merged
+
 
 class Pen(NamedValues):
     """ A YTT pen, containing styling information for text """
@@ -342,9 +381,9 @@ class CmdDef:
     """ A command definition for syntax commands """
     name : str
     args : list[str]
-    apply : Callable[[Self, DocTracker], None]
+    apply : Callable[[Self, DocState], None]
     
-    def __init__(self, name : str, action : Callable[[Self, DocTracker], None], *args : CmdArgDef) -> None:
+    def __init__(self, name : str, action : Callable[[Self, DocState], None], *args : CmdArgDef) -> None:
         self.name = name
         self.args = args
         self.apply = action
@@ -373,7 +412,7 @@ class ReadCmd:
         for i, arg in enumerate(args):
             if arg is not None:
                 self.arg_list[i] = cmd_def.args[i].evaluate(arg)
-    def __call__(self, context : DocTracker):
+    def __call__(self, context : DocState):
         self.cmd_def.apply(context, *self.arg_list)
         
 ###################
@@ -388,21 +427,58 @@ class Partial:
         return self.func(*args, **(self.kwargs | kwargs))
 
 class SwitchPenAttr:
-    def __init__(self, attr : str):
+    
+    def __init__(self, attr : str, srt_start : str | None = None, srt_end : str | None = None):
         self.attr = attr
-    def __call__(self, context : DocTracker, *_):
-        if context.curr_phase == ParserPhase.HEAD or context.curr_phase == ParserPhase.BODY:
-            setattr(self.attr, not getattr(context.curr_pen, self.attr, False))
+        if (srt_start is None and srt_end is not None) or (srt_start is not None and srt_end is None):
+            raise ValueError("srt_start and srt_end must be both None or not None")
+        self.srt_start = srt_start
+        self.srt_end = srt_end
+    
+    def head(self, state : DocState):
+        setattr(self.attr, not getattr(state.curr_built_pen, self.attr, False))
+    
+    def body(self, state : DocState):
+        curr_pen = state.curr_pen.get_pen()
+        if state.curr_pen.variant is None:
+            curr_pen.
+        new_val = not getattr(state.curr_built_pen, self.attr, False)
+        if new_val:
+            if self.srt_start is not None:
+                state.curr_srt_start.append(self.srt_start)
+                state.curr_srt_end.append(self.srt_end)
+            state.curr_pen = state.pens.get_variant_from_pen(state.curr_pen.get_base(), state.curr_pen.get_pen().merge())
+    def __call__(self, state : DocState, *_):
+        if state.curr_phase == ParserPhase.HEAD or state.curr_phase == ParserPhase.BODY:
+            setattr(self.attr, not getattr(state.curr_pen, self.attr, False))
 
 class SetPenAttrs():
     def __init__(self, *attrs : Any):
         self.attrs = attrs
-    def __call__(self, context : DocTracker, *args : Args):
-        for i in range(len(args)):
-            if args[i] is not None:
-                if context.curr_phase == ParserPhase.HEAD or context.curr_phase == ParserPhase.BODY:
-                    getattr(context.curr_win, "")
-                    
+    
+    def head(self, state : DocState, *args : Args):
+        for i, arg in enumerate(args):
+            if arg is not None:
+                setattr(state.curr_built_pen.base, self.attrs[i], arg)
+    def body(self, state : DocState, *args : Args):
+        if state.curr_pen.variant is None:
+            curr_var = Pen()
+            curr_pen = state.curr_pen.get_pen()
+        else:
+            curr_var = state.curr_pen.get_pen().copy()
+        
+        for i, arg in enumerate(args):
+            if arg is not None:
+                setattr(curr_var, self.attrs[i], arg)
+        
+        state.curr_pen = state.curr_pen.tracker.get_variant_from_pen(state.curr_pen.
+        pass
+    def __call__(self, state : DocState, *args : Args):
+        if state.curr_phase == ParserPhase.HEAD:
+            self.head(state, *args)
+        elif state.curr_phase == ParserPhase.BODY:
+            self.body(state, *args)
+
 
 #######################
 # Command definitions #
@@ -415,7 +491,7 @@ CMD_STRIKE = CmdDef("s", SwitchPenAttr("s"))
 
 CMD_ARG_COLOUR = ColourArgDef("colour")
 CMD_ARG_OPACITY = IntArgDef("opacity")
-CMD_ARG_EDGE = IntEnumArgDef("edge", Edge, bevel = Edge.BEVEL)
+CMD_ARG_EDGE = IntEnumArgDef("edge", Edge, bevel = Edge.BEVEL, soft = Edge.GLOW, glow = Edge.GLOW, hard = Edge.HARD, solid = Edge.HARD)
 
 CMD_FG = CmdDef("fg", CMD_ARG_COLOUR, CMD_ARG_OPACITY)
 CMD_BG = CmdDef("bg", CMD_ARG_COLOUR, CMD_ARG_OPACITY)
@@ -460,7 +536,7 @@ class PenTracker:
         self.pens.append(item)
         self.indices[item.name] = len(self.pens) - 1
     
-    def get_id(self, name : str, var : int | None = None):
+    def get_id(self, name : str, var : int | None = None) -> str:
         idnum = 1
         pen_idx = self.indices[name]
         for i in range(pen_idx):
@@ -470,9 +546,23 @@ class PenTracker:
         else:
             return str(idnum + var + 1)
     
-    def get_merge(self, base : PenRef, to_merge : Pen):
-        """ Returns a reference to a pen variant obtained by merging the provided base with the non None attributes in the provided pen """
-        
+    def base_from_name(self, name : str) -> PenBase:
+        return self.pens[self.indices[name]]
+    
+    def get_variant_from_pen(self, base : PenBase, variant_pen : Pen):
+        """ Returns a reference to a pen variant """
+        for attr in variant_pen.__dict__:
+            if base.base.eq_attr(attr, getattr(variant_pen, attr)):
+                setattr(variant_pen, attr, None)
+        if variant_pen.is_empty():
+            return PenRef(self, base.name)
+        for i, variant in enumerate(base.variants):
+            if variant == variant_pen:
+                return PenRef(self, base.name, i)
+        base.variants.append(variant_pen)
+        return PenRef(self, base.name, len(base.variants) - 1)
+            
+                
 
 class PenRef:
     name : str
@@ -486,24 +576,36 @@ class PenRef:
         
     def __repr__(self):
         return self.tracker.get_id(self.name, self.var)
+    
+    def get_base(self) -> PenBase:
+        return self.tracker.base_from_name(self.name)
+    
+    def get_pen(self) -> Pen:
+        base = self.get_base()
+        if self.var is None:
+            return base.pen.copy()
+        return base.variants[self.var].copy()
         
 class ParserPhase(Enum):
     HEAD = 0
     BODY = 1
     INTERPOLATE = 99
 
-class DocTracker:
+class DocState:
     doc : ET.ElementTree
     pens : PenTracker
     windows : list
     curr_pen : PenRef
+    curr_built_pen : PenBase
     curr_win : Window
     curr_phase : ParserPhase
+    curr_srt_start : list[str]
+    curr_srt_end : list[str]
     defining : bool
-    
+
 class Parser:
     _curr : str
-    _doc : DocTracker
+    _doc : DocState
     _cmds = dict[str, CmdDef]
 
     def __init__(self):
