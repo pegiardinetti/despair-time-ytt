@@ -10,9 +10,10 @@
 from __future__ import annotations
 
 from enum import Enum, IntEnum
+from collections import namedtuple
 from typing import Self, Callable, Any, Args
 from xml.etree import ElementTree as ET
-import re
+import re, copy
 
 """
 Process:
@@ -32,6 +33,8 @@ The state is comprised of:
     
 """
 
+class YTTWriterError(Exception):
+    pass
 
 ############
 # Settings #
@@ -147,7 +150,7 @@ class Font(IntEnum):
     SERIF_MONO = 2
     SANS = 3
     SANS_MONO = 4
-    CASUAL = 5
+    FANTASY = 5
     CURSIVE = 6
     SMALLCAPS = 7
 
@@ -189,6 +192,8 @@ class Justify(IntEnum):
 
 Align = Justify
 
+SRTTag = namedtuple("SRTTag", ["name", "attrs"], defaults=[None, None])
+
 ####################
 # Pens and windows #
 ####################
@@ -211,6 +216,15 @@ class NamedValues:
                 return False
         return True
     
+    def __getitem__(self, key : str):
+        return getattr(self, key)
+    
+    def __setitem__(self, key : str, value : Any):
+        setattr(self, key, value)
+    
+    def __delitem__(self, key : str):
+        setattr(self, key, None)
+    
     def copy(self) -> Self:
         cp = Pen()
         for attr in self.__slots__:
@@ -231,7 +245,6 @@ class Pen(NamedValues):
                  "bold",
                  "italics",
                  "under",
-                 "strike",
                  "colour",
                  "opacity",
                  "bg_colour",
@@ -251,7 +264,6 @@ class Pen(NamedValues):
             bold (bool): Whether or not the text is bold
             italics (bool): Whether or not the text is italic
             under (bool): Whether or not the text is underlined
-            strike (bool): Whether or not the text is struck through
             colour (Colour): Text colour
             opacity (int): Text opacity
             bg_colour (Colour): Background colour
@@ -266,7 +278,7 @@ class Pen(NamedValues):
         for name in properties.keys():
             setattr(self, name, properties[name])
 
-class WinStyle:
+class WinStyle(NamedValues):
     __slots__ = ("base_pen",
                  "pos",
                  "anchor",
@@ -353,7 +365,7 @@ class IntEnumArgDef(CmdArgDef):
         else:
             return self.enum(int(str))
     
-    def __init__(self, name : str, enum : type[IntEnum], **aliases) -> Self:
+    def __init__(self, name : str, enum : type[IntEnum], aliases : dict[str, Self]) -> Self:
         self.enum = enum
         self.aliases = aliases
         super().__init__(name, self.eval_int_enum)
@@ -383,7 +395,7 @@ class CmdDef:
     args : list[str]
     apply : Callable[[Self, DocState], None]
     
-    def __init__(self, name : str, action : Callable[[Self, DocState], None], *args : CmdArgDef) -> None:
+    def __init__(self, name : str, action : Callable[[DocState, Args], None], *args : CmdArgDef) -> None:
         self.name = name
         self.args = args
         self.apply = action
@@ -408,12 +420,12 @@ class ReadCmd:
         if len(args) > len(cmd_def.args):
             raise ValueError(f"List of arguments for {cmd_def.name} is too long")
         self.cmd_def = cmd_def
-        self.arg_list = list(len(args))
+        self.arg_list = [None]*len(args)
         for i, arg in enumerate(args):
             if arg is not None:
                 self.arg_list[i] = cmd_def.args[i].evaluate(arg)
-    def __call__(self, context : DocState):
-        self.cmd_def.apply(context, *self.arg_list)
+    def __call__(self, state : DocState):
+        self.cmd_def.apply(state, *self.arg_list)
         
 ###################
 # Command actions #
@@ -426,53 +438,105 @@ class Partial:
     def __call__(self, *args, **kwargs):
         return self.func(*args, **(self.kwargs | kwargs))
 
-class SwitchPenAttr:
+class Combine:
+    def __init__(self, *actions : Callable):
+        self.actions : list[Callable[[DocState, Args], None]] = actions
     
-    def __init__(self, attr : str, srt_start : str | None = None, srt_end : str | None = None):
+    def __call__(self, state : DocState, *args : Any):
+        for action in self.actions:
+            action(state, *args)
+
+class SwitchPenAttr:
+    def __init__(self, attr : str, srt : SRTTag | None = None):
         self.attr = attr
-        if (srt_start is None and srt_end is not None) or (srt_start is not None and srt_end is None):
-            raise ValueError("srt_start and srt_end must be both None or not None")
-        self.srt_start = srt_start
-        self.srt_end = srt_end
+        self.srt = srt
     
     def head(self, state : DocState):
-        setattr(self.attr, not getattr(state.curr_built_pen, self.attr, False))
+        curr_built_pen = state.curr_built_pen
+        old_val = curr_built_pen.pen[self.attr]
+        
+        if old_val is None:
+            old_val = state.pens.attr_base_value(curr_built_pen, self.attr)
+        
+        curr_built_pen.pen[self.attr] = not old_val
     
     def body(self, state : DocState):
-        curr_pen = state.curr_pen.get_pen()
+        
+        # Define the new "variant" for the base pen
+        # of the current pen.
+        curr_var = state.curr_pen.get_pen()
+        
+        # Sets the new variant to an empty pen
+        # if the current pen is a base pen.
         if state.curr_pen.variant is None:
-            curr_pen.
-        new_val = not getattr(state.curr_built_pen, self.attr, False)
+            curr_var = Pen()
+        
+        # If the attribute of interest is not None
+        # on the current variant, it sets it
+        # to be switched. This always fails on base pens,
+        # for which the variant is empty
+        if var_val := curr_var[self.attr] is not None:
+            new_val = not var_val
+        # If the attribute of interest is None,
+        # it checks recursively the base of each base pen
+        # until the attrubute is not None
+        # or there are no more bases 
+        else:
+            new_val = not state.pens.attr_base_value(state.curr_pen.get_base(), self.attr)
+        
+        # Sets the variant attribute
+        curr_var[self.attr] = new_val
+        
+        # Sets the current pen to the new variant,
+        # or an old one if it matches.
+        state.curr_pen = state.pens.get_variant_from_pen(curr_var)
+        
+        # Adds or removes the associated SRT tag
         if new_val:
-            if self.srt_start is not None:
-                state.curr_srt_start.append(self.srt_start)
-                state.curr_srt_end.append(self.srt_end)
-            state.curr_pen = state.pens.get_variant_from_pen(state.curr_pen.get_base(), state.curr_pen.get_pen().merge())
+            if self.srt is not None:
+                state.curr_srt_list.append(self.srt)
+        else:
+            if self.srt is not None:
+                for tag in state.curr_srt_list:
+                    if tag.name == self.srt.name:
+                        state.curr_srt_list.remove(tag)
+                        break
+                else:
+                    raise YTTWriterError(f"Tried removing tag '{self.srt.name}' from SRT tags, but it could not be found")
+        
     def __call__(self, state : DocState, *_):
-        if state.curr_phase == ParserPhase.HEAD or state.curr_phase == ParserPhase.BODY:
-            setattr(self.attr, not getattr(state.curr_pen, self.attr, False))
+        if state.curr_phase == ParserPhase.HEAD:
+            self.head(state)
+        elif state.curr_phase == ParserPhase.BODY:
+            self.body(state)
 
 class SetPenAttrs():
-    def __init__(self, *attrs : Any):
+    def __init__(self, *attrs : str):
         self.attrs = attrs
     
     def head(self, state : DocState, *args : Args):
+        curr_built_pen = state.curr_built_pen
         for i, arg in enumerate(args):
-            if arg is not None:
-                setattr(state.curr_built_pen.base, self.attrs[i], arg)
+            curr_built_pen[self.attrs[i]] = arg
+    
     def body(self, state : DocState, *args : Args):
+        # Define the new "variant" for the base pen
+        # of the current pen.
+        curr_var = state.curr_pen.get_pen()
+        
+        # Sets the new variant to an empty pen
+        # if the current pen is a base pen.
         if state.curr_pen.variant is None:
             curr_var = Pen()
-            curr_pen = state.curr_pen.get_pen()
-        else:
-            curr_var = state.curr_pen.get_pen().copy()
         
-        for i, arg in enumerate(args):
-            if arg is not None:
-                setattr(curr_var, self.attrs[i], arg)
+        # Sets each attribute to the provided value
+        for attr, arg in zip(self.attrs, args):
+            curr_var[attr] = arg
         
-        state.curr_pen = state.curr_pen.tracker.get_variant_from_pen(state.curr_pen.
-        pass
+        # Sets the current pen to the new variant,
+        # or an old one if it matches.
+        state.curr_pen = state.pens.get_variant_from_pen(curr_var)
+    
     def __call__(self, state : DocState, *args : Args):
         if state.curr_phase == ParserPhase.HEAD:
             self.head(state, *args)
@@ -484,27 +548,43 @@ class SetPenAttrs():
 # Command definitions #
 #######################
 
-CMD_BOLD = CmdDef("b", SwitchPenAttr("b"))
-CMD_ITALICS = CmdDef("i", SwitchPenAttr("i"))
-CMD_UL = CmdDef("u", SwitchPenAttr("u"))
-CMD_STRIKE = CmdDef("s", SwitchPenAttr("s"))
+CMD_BOLD = CmdDef("b", SwitchPenAttr("b", SRTTag("b")))
+CMD_ITALICS = CmdDef("i", SwitchPenAttr("i", SRTTag("i")))
+CMD_UL = CmdDef("u", SwitchPenAttr("u", SRTTag("u")))
+# CMD_STRIKE = CmdDef("s", SwitchPenAttr("s"))
 
 CMD_ARG_COLOUR = ColourArgDef("colour")
 CMD_ARG_OPACITY = IntArgDef("opacity")
-CMD_ARG_EDGE = IntEnumArgDef("edge", Edge, bevel = Edge.BEVEL, soft = Edge.GLOW, glow = Edge.GLOW, hard = Edge.HARD, solid = Edge.HARD)
+CMD_ARG_EDGE_ALIASES = {"bevel": Edge.BEVEL,
+                        "soft": Edge.GLOW,
+                        "glow": Edge.GLOW,
+                        "hard": Edge.HARD,
+                        "solid": Edge.HARD}
+CMD_ARG_EDGE = IntEnumArgDef("edge", Edge, CMD_ARG_EDGE_ALIASES)
 
-CMD_FG = CmdDef("fg", CMD_ARG_COLOUR, CMD_ARG_OPACITY)
-CMD_BG = CmdDef("bg", CMD_ARG_COLOUR, CMD_ARG_OPACITY)
-CMD_EDGE = CmdDef("edge", CMD_ARG_EDGE, CMD_ARG_COLOUR, CMD_ARG_OPACITY)
+CMD_FG = CmdDef("fg", SetPenAttrs("colour", "opacity"), CMD_ARG_COLOUR, CMD_ARG_OPACITY)
+CMD_BG = CmdDef("bg", SetPenAttrs("bg_colour", "bg_opacity"),CMD_ARG_COLOUR, CMD_ARG_OPACITY)
+CMD_EDGE = CmdDef("edge", SetPenAttrs("edge", "edge_colour", "edge_opacity"), CMD_ARG_EDGE, CMD_ARG_COLOUR, CMD_ARG_OPACITY)
 
-CMD_ARG_FONT = IntEnumArgDef("font", Font)
-CMD_FONT = CmdDef("ff", CMD_ARG_FONT)
+CMD_ARG_FONT_ALIASES = {"serif" : Font.SERIF,
+                        "serif-mono": Font.SERIF_MONO,
+                        "serif-monospace": Font.SERIF_MONO,
+                        "sans": Font.SANS,
+                        "sans-serif": Font.SANS,
+                        "sans-mono": Font.SANS_MONO,
+                        "sans-serif-monospace": Font.SANS_MONO,
+                        "fantasy": Font.FANTASY,
+                        "casual": Font.FANTASY,
+                        "cursive": Font.CURSIVE,
+                        "small-caps": Font.SMALLCAPS}
+CMD_ARG_FONT = IntEnumArgDef("font", Font, CMD_ARG_FONT_ALIASES)
+CMD_FONT = CmdDef("ff", SetPenAttrs("font_face"), CMD_ARG_FONT)
 
 CMD_ARG_SIZE = SizeArgDef("size")
-CMD_SIZE = CmdDef("sz", CMD_ARG_SIZE)
+CMD_SIZE = CmdDef("sz", SetPenAttrs("font_size"), CMD_ARG_SIZE)
 
-CMD_ARG_RUBY = IntEnumArgDef("ruby", Ruby)
-CMD_RUBY = CmdDef("ruby", CMD_ARG_RUBY)
+# CMD_ARG_RUBY = IntEnumArgDef("ruby", Ruby)
+# CMD_RUBY = CmdDef("ruby", CMD_ARG_RUBY)
 
 CMD_ARG_PEN_ID = StrArgDef("pen-id")
 CMD_NEWPEN = CmdDef("newpen", CMD_ARG_PEN_ID)
@@ -521,16 +601,17 @@ ET._escape_attrib = lambda x : _escape_attrib(str(x))
 
 class PenBase:
     name : str
-    base : Pen
+    pen : Pen
     variants : list[Pen] = list()
     
-    def __init__(self, base : Pen, name : str):
-        self.base = base
+    def __init__(self, pen : Pen, name : str):
+        self.pen = pen
         self.name = name
 
 class PenTracker:
     pens : list[PenBase] = []
     indices : dict[str, int] = dict()
+    _temp : int | None = None
     
     def append(self, item : PenBase):
         self.pens.append(item)
@@ -549,27 +630,48 @@ class PenTracker:
     def base_from_name(self, name : str) -> PenBase:
         return self.pens[self.indices[name]]
     
-    def get_variant_from_pen(self, base : PenBase, variant_pen : Pen):
+    def attr_base_value(self, first_base : PenBase, attr : str) -> Any:
+        curr_base = first_base.pen
+        base_val = curr_base[attr]
+        
+        while curr_base.base is not None and base_val is None:
+            curr_base = self.base_from_name(curr_base.base).pen
+            base_val = curr_base[attr]
+        
+        return base_val
+    
+    def get_variant_from_pen(self, base : PenBase, variant_pen : Pen, temp : bool = True):
         """ Returns a reference to a pen variant """
         for attr in variant_pen.__dict__:
-            if base.base.eq_attr(attr, getattr(variant_pen, attr)):
+            if base.pen.eq_attr(attr, getattr(variant_pen, attr)):
                 setattr(variant_pen, attr, None)
         if variant_pen.is_empty():
             return PenRef(self, base.name)
         for i, variant in enumerate(base.variants):
             if variant == variant_pen:
                 return PenRef(self, base.name, i)
+        if temp:
+            if self._temp is not None:
+                del self.pens[self._temp].variants[-1]
+            self._temp = self.pens.index(base)
         base.variants.append(variant_pen)
         return PenRef(self, base.name, len(base.variants) - 1)
-            
-                
+    
+    def clear_temp(self, check_for_ref : PenRef):
+        if self._temp is not None:
+            if self.pens[self._temp].name != check_for_ref.name or len(self.pens[self._temp].variants) - 1 != check_for_ref.var:
+                del self.pens[self._temp].variants[-1]
+            self._temp = None
 
 class PenRef:
     name : str
     tracker : PenTracker
     variant : int | None
     
-    def __init__(self, tracker : PenTracker, name : str, variant : int | None = None):
+    def __init__(self,
+                 tracker : PenTracker,
+                 name : str, 
+                 variant : int | None = None):
         self.tracker = tracker
         self.name = name
         self.var = variant
@@ -597,10 +699,9 @@ class DocState:
     windows : list
     curr_pen : PenRef
     curr_built_pen : PenBase
-    curr_win : Window
+    # curr_win : Window
     curr_phase : ParserPhase
-    curr_srt_start : list[str]
-    curr_srt_end : list[str]
+    curr_srt_list : list[SRTTag]
     defining : bool
 
 class Parser:
